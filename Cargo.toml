@@ -1,0 +1,24 @@
+[package]
+name = "wikipedia-cli"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal-based Wikipedia browser built with SuperLightTUI"
+license = "MIT"
+repository = "https://github.com/subinium/wikipedia-cli"
+keywords = ["wikipedia", "terminal", "tui", "cli", "browser"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "wikipedia-cli"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.29"
+htmd = "0.5"
+html2text = "0.16"
+image = "0.25"
+reqwest = { version = "0.13", features = ["blocking", "json"] }
+scraper = "0.26"
+serde_json = "1"
+superlighttui = { version = "0.15.4", features = ["image"] }
+urlencoding = "2"
