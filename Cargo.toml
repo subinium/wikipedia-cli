@@ -17,8 +17,9 @@ crossterm = "0.29"
 htmd = "0.5"
 html2text = "0.16"
 image = "0.25"
+regex-lite = "0.1"
 reqwest = { version = "0.13", features = ["blocking", "json"] }
 scraper = "0.26"
 serde_json = "1"
-superlighttui = { version = "0.15.4", features = ["image"] }
+superlighttui = { version = "0.15.5", features = ["image", "kitty-compress"] }
 urlencoding = "2"

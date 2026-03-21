@@ -2,13 +2,16 @@
 
 use scraper::{Html, Selector};
 use slt::*;
+use std::collections::HashMap;
 use std::sync::mpsc;
 
 // ─── Data Types ───
 
 struct PageImage {
+    rgba: Vec<u8>,
+    pixel_width: u32,
+    pixel_height: u32,
     halfblock: HalfBlockImage,
-    rows: u32,
 }
 
 struct InfoboxEntry {
@@ -22,6 +25,13 @@ struct WikiTable {
     rows: Vec<Vec<String>>,
 }
 
+struct ContentImage {
+    rgba: Vec<u8>,
+    pixel_width: u32,
+    pixel_height: u32,
+    halfblock: HalfBlockImage,
+}
+
 struct Page {
     title: String,
     content: String,
@@ -30,6 +40,7 @@ struct Page {
     tables: Vec<WikiTable>,
     lang: String,
     image: Option<PageImage>,
+    content_images: HashMap<String, ContentImage>,
 }
 
 struct TocEntry {
@@ -105,9 +116,44 @@ fn extract_toc(content: &str) -> Vec<TocEntry> {
 }
 
 
-/// Render section body — SLT 0.15.4 handles all wrapping including links
-fn render_body(ui: &mut Context, body: &str) {
-    ui.markdown(body);
+/// Render section body with inline image support
+fn render_body(ui: &mut Context, body: &str, content_images: &HashMap<String, ContentImage>) {
+    let img_re = regex_lite::Regex::new(r"^!\[([^\]]*)\]\(([^)]+)\)$").unwrap();
+    let mut text_buf = String::new();
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(cap) = img_re.captures(trimmed) {
+            // Flush text before image
+            if !text_buf.is_empty() {
+                ui.markdown(text_buf.trim());
+                text_buf.clear();
+            }
+            let url = cap[2].trim();
+            if let Some(img) = content_images.get(url) {
+                let use_kitty = std::env::var("WIKI_IMAGE")
+                    .map(|v| v != "halfblock")
+                    .unwrap_or(true);
+                if use_kitty {
+                    ui.kitty_image_fit(&img.rgba, img.pixel_width, img.pixel_height, 40);
+                } else {
+                    ui.image(&img.halfblock);
+                }
+            } else {
+                // Image not downloaded — show alt text
+                let alt = &cap[1];
+                if !alt.is_empty() {
+                    ui.text(alt).fg(DIM);
+                }
+            }
+        } else {
+            text_buf.push_str(line);
+            text_buf.push('\n');
+        }
+    }
+    if !text_buf.is_empty() {
+        ui.markdown(text_buf.trim());
+    }
 }
 
 /// Find and remove the infobox pipe table block from content.
@@ -288,8 +334,11 @@ fn clean_wiki_markdown(md: &str) -> String {
             || trimmed.starts_with("style=")
         { continue; }
 
-        // Skip broken image refs
-        if trimmed.starts_with("[![](//upload.wikimedia.org") || trimmed.starts_with("![](//") {
+        // Convert protocol-relative image URLs to absolute so markdown renderer can use them
+        if trimmed.starts_with("[![](//") || trimmed.starts_with("![](//") {
+            let fixed = line.replace("![](//", "![](https://").replace("[![](//", "[![](https://");
+            lines.push(clean_inline_refs(&fixed));
+            prev_blank = false;
             continue;
         }
 
@@ -515,8 +564,10 @@ fn fetch_page(title: &str, lang: &str, tx: mpsc::Sender<Msg>) {
                         let page_title = json["parse"]["title"]
                             .as_str().unwrap_or(&title).to_string();
                         let thumb_image = fetch_thumbnail(&client, &lang, &page_title);
+                        let content_images = fetch_content_images(&client, &content);
                         let _ = tx.send(Msg::PageLoaded(Page {
-                            title: page_title, content, toc, infobox, tables, lang, image: thumb_image,
+                            title: page_title, content, toc, infobox, tables, lang,
+                            image: thumb_image, content_images,
                         }));
                     } else {
                         let info = json["error"]["info"].as_str().unwrap_or("Page not found");
@@ -544,14 +595,62 @@ fn fetch_thumbnail(
     let thumb_url = page["thumbnail"]["source"].as_str()?;
     let img_bytes = client.get(thumb_url).send().ok()?.bytes().ok()?;
     let dynamic_img = image::load_from_memory(&img_bytes).ok()?;
+    let rgba_img = dynamic_img.to_rgba8();
+    let pixel_w = rgba_img.width();
+    let pixel_h = rgba_img.height();
     let cols = 32u32;
-    let pixel_w = dynamic_img.width();
-    let pixel_h = dynamic_img.height();
     let rows = if pixel_w > 0 {
         ((cols as f64) * (pixel_h as f64) / (pixel_w as f64) / 2.0).max(6.0) as u32
     } else { 15 };
     let halfblock = HalfBlockImage::from_dynamic(&dynamic_img, cols, rows);
-    Some(PageImage { halfblock, rows })
+    Some(PageImage {
+        rgba: rgba_img.into_raw(),
+        pixel_width: pixel_w,
+        pixel_height: pixel_h,
+        halfblock,
+    })
+}
+
+/// Extract image URLs from markdown content and download them
+fn fetch_content_images(
+    client: &reqwest::blocking::Client,
+    content: &str,
+) -> HashMap<String, ContentImage> {
+    let mut images = HashMap::new();
+    let re_pattern = regex_lite::Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap();
+
+    for cap in re_pattern.captures_iter(content) {
+        let url = cap[2].trim().to_string();
+        if images.contains_key(&url) {
+            continue;
+        }
+        if let Some(img) = download_content_image(client, &url) {
+            images.insert(url, img);
+        }
+    }
+    images
+}
+
+fn download_content_image(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Option<ContentImage> {
+    let img_bytes = client.get(url).send().ok()?.bytes().ok()?;
+    let dynamic_img = image::load_from_memory(&img_bytes).ok()?;
+    let rgba_img = dynamic_img.to_rgba8();
+    let pixel_w = rgba_img.width();
+    let pixel_h = rgba_img.height();
+    let cols = 40u32;
+    let rows = if pixel_w > 0 {
+        ((cols as f64) * (pixel_h as f64) / (pixel_w as f64) / 2.0).max(4.0) as u32
+    } else { 10 };
+    let halfblock = HalfBlockImage::from_dynamic(&dynamic_img, cols, rows);
+    Some(ContentImage {
+        rgba: rgba_img.into_raw(),
+        pixel_width: pixel_w,
+        pixel_height: pixel_h,
+        halfblock,
+    })
 }
 
 // ─── UI Components ───
@@ -725,7 +824,7 @@ fn render_article(
                         });
                         if !body.is_empty() {
                             ui.container().px(2).py(1).col(|ui| {
-                                render_body(ui, body);
+                                render_body(ui, body, &page.content_images);
                             });
                         }
                     }
@@ -737,14 +836,14 @@ fn render_article(
                         });
                         if !body.is_empty() {
                             ui.container().px(3).py(1).col(|ui| {
-                                render_body(ui, body);
+                                render_body(ui, body, &page.content_images);
                             });
                         }
                     }
                     _ => {
                         if !body.is_empty() {
                             ui.container().px(2).py(1).col(|ui| {
-                                render_body(ui, body);
+                                render_body(ui, body, &page.content_images);
                             });
                         }
                     }
@@ -793,9 +892,18 @@ fn render_article(
                 .px(1)
                 .py(2)
                 .col(|ui| {
-                    // Image
+                    // Image — Kitty (pixel-perfect) or halfblock
                     if let Some(img) = &page.image {
-                        ui.image(&img.halfblock);
+                        let use_kitty = std::env::var("WIKI_IMAGE")
+                            .map(|v| v != "halfblock")
+                            .unwrap_or(true);
+                        if use_kitty {
+                            ui.kitty_image_fit(
+                                &img.rgba, img.pixel_width, img.pixel_height, 34,
+                            );
+                        } else {
+                            ui.image(&img.halfblock);
+                        }
                         ui.text(&page.title).fg(DIM).align(Align::Center);
                     }
                     // Structured info
